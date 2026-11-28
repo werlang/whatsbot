@@ -1,15 +1,19 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { DisconnectReason, makeWASocket, useMultiFileAuthState } from "baileys";
+import { randomBytes } from "node:crypto";
+import { Browsers, DisconnectReason, makeWASocket, proto, useMultiFileAuthState } from "baileys";
 import pino from "pino";
 import QRCode from "qrcode";
 import { appConfig } from "../config/app-config.js";
 import { HttpError } from "../helpers/error.js";
+import { mapHistoryMessage, normalizeHistoryChatJid, readStoredHistoryChatAlias } from "../helpers/message-history.js";
 import { CONTACT_TARGET_TYPE, GROUP_TARGET_TYPE, normalizeMessageTarget } from "../helpers/message-target.js";
 import { normalizePhoneNumber } from "../helpers/phone-number.js";
+import { Message } from "../model/message.js";
 import { isWhatsBotCommand } from "./whatsapp-command.js";
 
 const BRAZIL_COUNTRY_CODE = "55";
+const HISTORY_SHUTDOWN_TIMEOUT_MS = 2000;
 const CONTACT_SERVER = "s.whatsapp.net";
 const CONTACT_CHAT_SERVER = "c.us";
 const GROUP_ID_PATTERN = /^(\d+(?:-\d+)?)@g\.us$/i;
@@ -168,15 +172,16 @@ function readDisconnectReasonName(statusCode) {
  * Creates one Baileys socket with a pino logger at warn level and no browser.
  *
  * @param {object} auth Multi-file authentication state.
+ * @param {object} historyOptions History options for the configured session.
  * @returns {object} Baileys socket.
  */
-function createDefaultSocket(auth) {
+function createDefaultSocket(auth, historyOptions) {
     return makeWASocket({
         auth,
         logger: pino({ level: BAILEYS_LOG_LEVEL }),
         printQRInTerminal: false,
         markOnlineOnConnect: false,
-        syncFullHistory: false,
+        ...historyOptions,
         generateHighQualityLinkPreview: false,
         getMessage: async () => undefined,
     });
@@ -197,6 +202,7 @@ class WhatsAppClientManager {
      * @param {Function} [options.runClientBoot] Serializes boots across sessions.
      * @param {Function|null} [options.createSocket] Socket factory (DI seam for tests).
      * @param {Function} [options.createAuthState] Auth-state factory (DI seam for tests).
+     * @param {object} [options.messageModel] Session-scoped history persistence.
      */
     constructor(config = appConfig.whatsapp, {
         logger = console,
@@ -205,6 +211,7 @@ class WhatsAppClientManager {
         runClientBoot = operation => operation(),
         createSocket = createDefaultSocket,
         createAuthState = useMultiFileAuthState,
+        messageModel = Message,
     } = {}) {
         this.config = config;
         this.runClientBoot = runClientBoot;
@@ -213,6 +220,9 @@ class WhatsAppClientManager {
         this.buildSelfCommandErrorReply = buildSelfCommandErrorReply;
         this.createSocket = createSocket;
         this.createAuthState = createAuthState;
+        this.messageModel = messageModel;
+        this.historyAnchors = new Map();
+        this.pendingHistoryBatches = new Set();
         this.client = null;
         this.saveCreds = null;
         this.saveCredsPromise = null;
@@ -397,7 +407,15 @@ class WhatsAppClientManager {
         const { state, saveCreds } = await this.createAuthState(authDirectory);
         this.saveCreds = saveCreds;
 
-        const socket = await this.createSocket(state);
+        const syncFullHistory = this.config.syncFullHistory === true;
+        const historyOptions = { syncFullHistory };
+        if (syncFullHistory) {
+            // Baileys advertises full history in Desktop mode and otherwise filters FULL batches.
+            historyOptions.browser = Browsers.macOS("Desktop");
+            historyOptions.shouldSyncHistoryMessage = () => true;
+        }
+
+        const socket = await this.createSocket(state, historyOptions);
         this.client = socket;
         this.registerLifecycleHandlers();
         return socket;
@@ -576,20 +594,150 @@ class WhatsAppClientManager {
     }
 
     /**
-     * Handles one Baileys messages.upsert payload and schedules commands sent to self.
+     * Persists all upserts while the existing self-command flow runs independently.
      *
      * @param {{ messages?: Array<object>, type?: string }} payload Upsert payload.
      */
     async handleMessagesUpsert(payload = {}) {
-        if (!PROCESSED_MESSAGE_TYPES.has(String(payload?.type || ""))) {
-            return;
+        const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+        const persistence = this.persistMessageHistory(messages);
+
+        if (PROCESSED_MESSAGE_TYPES.has(String(payload?.type || ""))) {
+            for (const message of messages) {
+                await this.handleIncomingMessage(message).catch(error => {
+                    this.logger.error(`Failed to process message command for session ${this.config.clientId}:`, error);
+                });
+            }
         }
 
-        for (const message of Array.isArray(payload.messages) ? payload.messages : []) {
-            await this.handleIncomingMessage(message).catch(error => {
-                this.logger.error(`Failed to process message command for session ${this.config.clientId}:`, error);
-            });
+        await persistence;
+    }
+
+    /**
+     * Tracks an accepted batch so a graceful shutdown can give its writes time to finish.
+     */
+    persistMessageHistory(messages) {
+        if (messages.length === 0) return Promise.resolve();
+
+        const batch = this.writeHistoryMessages(messages).finally(() => this.pendingHistoryBatches.delete(batch));
+        this.pendingHistoryBatches.add(batch);
+        return batch;
+    }
+
+    /** Persists a batch sequentially with per-message failure isolation and redacted logs. */
+    async writeHistoryMessages(messages) {
+        for (const message of messages) {
+            try {
+                const wireJid = normalizeHistoryChatJid(message?.key?.remoteJid);
+                const chatJid = await this.resolveMessageHistoryChatJid(wireJid, message?.key?.remoteJidAlt);
+                const row = mapHistoryMessage(this.config.clientId, message, chatJid);
+                if (!row) continue;
+
+                await this.messageModel.upsert(row);
+                for (const [cacheKey, entry] of this.historyAnchors) {
+                    if (entry.chatJids.includes(chatJid) || entry.chatJids.includes(wireJid)) {
+                        this.historyAnchors.delete(cacheKey);
+                    }
+                }
+            } catch (error) {
+                const reason = error?.data?.error?.code || error?.code || error?.name || "unknown";
+                this.logger.error(`Could not persist WhatsApp message for session ${this.config.clientId}:`, reason);
+            }
         }
+    }
+
+    /**
+     * Resolves a message's phone alias using its alternate key or Baileys' local mapping store.
+     */
+    async resolveMessageHistoryChatJid(wireJid, rawAlternateJid) {
+        const alternateJid = normalizeHistoryChatJid(rawAlternateJid);
+        const lidJid = [wireJid, alternateJid].find(jid => jid.endsWith("@lid"));
+        if (!lidJid) return wireJid;
+
+        const knownPhoneJid = normalizeHistoryChatJid(this.lidToPn.get(lidJid));
+        let phoneJid = [wireJid, alternateJid].find(jid => jid.endsWith(`@${CONTACT_SERVER}`)) || knownPhoneJid;
+        if (!phoneJid) {
+            // The buffered history event can omit lidPnMappings after Baileys has saved them.
+            const mappingStore = this.client?.signalRepository?.lidMapping;
+            try {
+                phoneJid = normalizeHistoryChatJid(await mappingStore?.getPNForLID?.(lidJid));
+            } catch {
+                // Unresolved messages remain addressable by their LID.
+            }
+        }
+        if (phoneJid && phoneJid !== knownPhoneJid) {
+            this.handleLidMappingUpdate({ lid: lidJid, pn: phoneJid });
+        }
+        return wireJid === lidJid ? phoneJid || wireJid : wireJid;
+    }
+
+    /**
+     * Resolves equivalent PN and LID chat keys without requesting contact data from WhatsApp.
+     */
+    async getHistoryChatJids(chatJid) {
+        const jid = normalizeHistoryChatJid(chatJid);
+        const phoneJid = normalizeHistoryChatJid(this.lidToPn.get(jid)) || jid;
+        const chatJids = new Set([jid, phoneJid]);
+        if (phoneJid.endsWith(`@${CONTACT_SERVER}`)) {
+            for (const [lid, phone] of this.lidToPn) {
+                if (normalizeHistoryChatJid(phone) === phoneJid) chatJids.add(lid);
+            }
+        }
+        if (chatJids.size === 1) {
+            const storedAlias = await readStoredHistoryChatAlias(jid, {
+                keys: this.client?.authState?.keys,
+                authDirectory: this.getAuthDirectory(),
+            });
+            if (storedAlias) chatJids.add(storedAlias);
+        }
+        return [...chatJids];
+    }
+
+    /**
+     * Loads the durable oldest anchor once per chat until another write invalidates it.
+     */
+    async readHistoryAnchor(chatJids) {
+        const cacheKey = [...chatJids].sort().join(",");
+        const cached = this.historyAnchors.get(cacheKey);
+        if (cached) return cached.lookup;
+
+        const lookup = this.messageModel.findOldest(this.config.clientId, chatJids);
+        const entry = { chatJids, lookup };
+        this.historyAnchors.set(cacheKey, entry);
+        let anchor;
+        try {
+            anchor = await lookup;
+            return anchor;
+        } finally {
+            if (!anchor && this.historyAnchors.get(cacheKey) === entry) this.historyAnchors.delete(cacheKey);
+        }
+    }
+
+    /**
+     * Sends an on-demand history request and returns the anchor before any reply batch arrives.
+     */
+    async requestMessageHistory(chatJid, count) {
+        const client = this.client;
+        if (!this.isReady() || typeof client?.fetchMessageHistory !== "function") {
+            throw new HttpError(503, "WhatsApp session is not ready to request message history.");
+        }
+
+        const chatJids = await this.getHistoryChatJids(chatJid);
+        const storedAnchor = await this.readHistoryAnchor(chatJids);
+        if (!this.isReady() || this.client !== client) {
+            throw new HttpError(503, "WhatsApp session is not ready to request message history.");
+        }
+
+        const anchor = storedAnchor || {
+            key: { remoteJid: normalizeHistoryChatJid(chatJid), fromMe: false, id: `3EB0${randomBytes(8).toString("hex").toUpperCase()}` },
+            timestamp: Date.now(),
+        };
+        if (!storedAnchor) {
+            this.logger.info?.(`Using an experimental synthetic history anchor for session ${this.config.clientId}.`);
+        }
+
+        await client.fetchMessageHistory(count, anchor.key, anchor.timestamp);
+        return { ...anchor, synthetic: !storedAnchor };
     }
 
     /**
@@ -1301,9 +1449,9 @@ class WhatsAppClientManager {
     }
 
     /**
-     * Ingests one history-sync batch into the directory.
+     * Ingests one history-sync batch into the directory and persists its messages.
      *
-     * @param {{ chats?: Array<object>, contacts?: Array<object>, lidPnMappings?: Array<object> }} payload History sync payload.
+     * @param {object} payload History sync messages, directory data, and progress metadata.
      */
     ingestHistorySet(payload = {}) {
         let changed = false;
@@ -1314,6 +1462,13 @@ class WhatsAppClientManager {
         }
 
         for (const chat of Array.isArray(payload?.chats) ? payload.chats : []) {
+            // Buffered syncs can drop the mapping list while keeping both aliases on the chat.
+            const jid = normalizeHistoryChatJid(chat?.id);
+            const lid = jid.endsWith("@lid") ? jid : normalizeHistoryChatJid(chat?.lidJid);
+            const pn = jid.endsWith(`@${CONTACT_SERVER}`) ? jid : normalizeHistoryChatJid(chat?.pnJid);
+            if (lid.endsWith("@lid") && pn.endsWith(`@${CONTACT_SERVER}`)) {
+                changed = this.storeLidMapping({ lid, pn }) || changed;
+            }
             changed = this.mergeChatRecord(chat) || changed;
         }
 
@@ -1324,6 +1479,17 @@ class WhatsAppClientManager {
         if (changed) {
             this.rebuildChatDirectory();
         }
+
+        const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+        const { progress, isLatest, syncType, isOnDemand } = payload || {};
+        this.logger.info?.(`WhatsApp history batch for session ${this.config.clientId}:`, {
+            progress: progress ?? null,
+            isLatest: isLatest ?? null,
+            syncType: syncType ?? null,
+            isOnDemand: isOnDemand ?? (syncType === proto.HistorySync.HistorySyncType.ON_DEMAND),
+            messageCount: messages.length,
+        });
+        return this.persistMessageHistory(messages);
     }
 
     /**
@@ -2022,6 +2188,7 @@ class WhatsAppClientManager {
         this.reconnectStopped = true;
         this.cancelReconnect();
         await this.initializingPromise?.catch(() => {});
+        await this.drainHistoryBatches();
         await this.flushChatDirectory().catch(() => {});
         await this.disposeClient();
         this.updateState({
@@ -2034,6 +2201,21 @@ class WhatsAppClientManager {
             clientInfo: null,
             disconnectReason: null,
         });
+    }
+
+    /** Gives accepted writes a bounded grace period even when the database is unavailable. */
+    async drainHistoryBatches() {
+        if (this.pendingHistoryBatches.size === 0) return;
+
+        let timer;
+        try {
+            await Promise.race([
+                Promise.allSettled(this.pendingHistoryBatches),
+                new Promise(resolve => { timer = setTimeout(resolve, HISTORY_SHUTDOWN_TIMEOUT_MS); }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /**

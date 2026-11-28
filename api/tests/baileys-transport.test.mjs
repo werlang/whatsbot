@@ -71,12 +71,12 @@ function createFakeSocket() {
 /**
  * Creates a temp auth path shared by one test.
  *
- * @param {object} t Test context.
+ * @param {object} [t] Test context when the caller owns directory cleanup.
  * @returns {Promise<string>} Temp directory.
  */
 async function createAuthPath(t) {
     const authPath = await fs.mkdtemp(path.join(os.tmpdir(), "whatsbot-baileys-"));
-    t.after(() => fs.rm(authPath, { recursive: true, force: true }));
+    t?.after(() => fs.rm(authPath, { recursive: true, force: true }));
     return authPath;
 }
 
@@ -101,7 +101,7 @@ async function createHarness(t, {
         t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
     }
 
-    const resolvedAuthPath = authPath || await createAuthPath(t);
+    const resolvedAuthPath = authPath || await createAuthPath();
     const sockets = [];
     const manager = new WhatsAppClientManager({
         clientId: "main",
@@ -114,6 +114,7 @@ async function createHarness(t, {
         ...config,
     }, {
         logger: silentLogger,
+        messageModel: { async upsert() {} },
         onSelfCommand,
         createAuthState: async () => ({ state: { creds: {}, keys: {} }, saveCreds: async () => {} }),
         createSocket: async () => {
@@ -123,7 +124,10 @@ async function createHarness(t, {
         },
     });
 
-    t.after(() => manager.destroy());
+    t.after(async () => {
+        await manager.destroy();
+        if (!authPath) await fs.rm(resolvedAuthPath, { recursive: true, force: true });
+    });
 
     return { manager, sockets, authPath: resolvedAuthPath };
 }

@@ -168,6 +168,7 @@ test('Mysql.probe bounds a hung database operation', async t => {
 test('Mysql.probe checks connectivity and required tables on every call', async t => {
     const statements = [];
     t.mock.method(Mysql, 'connect', async () => Mysql);
+    t.mock.method(Mysql, 'ensureMessageSchema', async () => {});
     const originalConnection = Mysql.connection;
     Mysql.connection = { async execute(sql) { statements.push(sql); return [[]]; } };
     t.after(() => { Mysql.connection = originalConnection; });
@@ -175,9 +176,9 @@ test('Mysql.probe checks connectivity and required tables on every call', async 
     await Mysql.probe();
     assert.deepEqual(statements, [
         'SELECT 1', 'SELECT id FROM scheduled_messages LIMIT 0',
-        'SELECT session_id FROM whatsapp_session_access LIMIT 0',
+        'SELECT session_id FROM whatsapp_session_access LIMIT 0', 'SELECT id FROM messages LIMIT 0',
         'SELECT 1', 'SELECT id FROM scheduled_messages LIMIT 0',
-        'SELECT session_id FROM whatsapp_session_access LIMIT 0',
+        'SELECT session_id FROM whatsapp_session_access LIMIT 0', 'SELECT id FROM messages LIMIT 0',
     ]);
 });
 
