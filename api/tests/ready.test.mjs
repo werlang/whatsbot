@@ -175,9 +175,9 @@ test('Mysql.probe checks connectivity and required tables on every call', async 
     await Mysql.probe();
     assert.deepEqual(statements, [
         'SELECT 1', 'SELECT id FROM scheduled_messages LIMIT 0',
-        'SELECT session_id FROM whatsapp_session_access LIMIT 0',
+        'SELECT session_id FROM whatsapp_session_access LIMIT 0', 'SELECT id FROM messages LIMIT 0',
         'SELECT 1', 'SELECT id FROM scheduled_messages LIMIT 0',
-        'SELECT session_id FROM whatsapp_session_access LIMIT 0',
+        'SELECT session_id FROM whatsapp_session_access LIMIT 0', 'SELECT id FROM messages LIMIT 0',
     ]);
 });
 

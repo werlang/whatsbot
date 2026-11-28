@@ -5,6 +5,34 @@ import { sendSuccess } from "../helpers/response.js";
 import { normalizeSessionId } from "../helpers/session.js";
 import { whatsappSessionManager as defaultWhatsAppSessionManager } from "../services/whatsapp-session-manager.js";
 
+const HISTORY_CHAT_JID_PATTERN = /^(?:\d{1,32}@(?:c\.us|s\.whatsapp\.net|lid)|\d{1,32}(?:-\d{1,32})?@g\.us)$/i;
+
+/**
+ * Validates a group, phone number, or LID chat address supplied to a history route.
+ */
+function readHistoryChatJid(value) {
+    const chatJid = typeof value === "string" ? value.trim().toLowerCase() : "";
+    if (!HISTORY_CHAT_JID_PATTERN.test(chatJid)) {
+        throw new HttpError(400, "chatJid must be a WhatsApp contact or group JID.");
+    }
+
+    return chatJid;
+}
+
+/**
+ * Validates a history batch size or applies the route's default for an omitted value.
+ */
+function readHistorySize(value, { name, max, fallback }) {
+    if (value === undefined && fallback !== undefined) return fallback;
+
+    const size = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+    if (!Number.isInteger(size) || size < 1 || size > max) {
+        throw new HttpError(400, `${name} must be an integer from 1 to ${max}.`);
+    }
+
+    return size;
+}
+
 /**
  * Builds the WhatsApp session routes with an injectable client manager.
  */
@@ -71,6 +99,44 @@ function createWhatsAppRouter({ whatsappClientManager = defaultWhatsAppSessionMa
             return next(error instanceof HttpError
                 ? error
                 : new HttpError(500, "Could not load the WhatsApp session state.", error));
+        }
+    });
+
+    router.get("/sessions/:sessionId/history", async (req, res, next) => {
+        res.setHeader("Cache-Control", "private, no-store");
+
+        try {
+            const sessionId = normalizeSessionId(req.params.sessionId, { required: true });
+            await whatsappClientManager.assertAuthorizedSession(sessionId, readSessionToken(req), { history: true });
+
+            const chatJid = readHistoryChatJid(req.query.chatJid);
+            const limit = readHistorySize(req.query.limit, { name: "limit", max: 1000, fallback: 200 });
+            const messages = await whatsappClientManager.listMessageHistory(sessionId, chatJid, limit);
+
+            return sendSuccess(res, { data: { messages } });
+        } catch (error) {
+            return next(error instanceof HttpError
+                ? error
+                : new HttpError(500, "Could not load the WhatsApp message history."));
+        }
+    });
+
+    router.post("/sessions/:sessionId/history/request", async (req, res, next) => {
+        res.setHeader("Cache-Control", "private, no-store");
+
+        try {
+            const sessionId = normalizeSessionId(req.params.sessionId, { required: true });
+            await whatsappClientManager.assertAuthorizedSession(sessionId, readSessionToken(req), { history: true });
+
+            const chatJid = readHistoryChatJid(req.body?.chatJid);
+            const count = readHistorySize(req.body?.count, { name: "count", max: 50 });
+            const anchor = await whatsappClientManager.requestMessageHistory(sessionId, chatJid, count);
+
+            return sendSuccess(res, { data: { anchor } });
+        } catch (error) {
+            return next(error instanceof HttpError
+                ? error
+                : new HttpError(503, "Could not request the WhatsApp message history."));
         }
     });
 

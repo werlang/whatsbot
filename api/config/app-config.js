@@ -37,6 +37,8 @@ function createAppConfig(env = process.env) {
         whatsapp: {
             clientId: 'main',
             authPath: '/whatsapp/auth',
+            syncFullHistory: String(env.WHATSAPP_SYNC_FULL_HISTORY || '').trim().toLowerCase() === 'true',
+            historyAccessToken: (env.WHATSAPP_HISTORY_ACCESS_TOKEN || '').trim().toLowerCase(),
             reconnectMaxAttempts: Math.max(0, readInteger(env.WHATSAPP_RECONNECT_MAX_ATTEMPTS, 5)),
             reconnectDelayMs: Math.max(1, readInteger(env.WHATSAPP_RECONNECT_DELAY_MS, 1000)),
             reconnectMaxDelayMs: Math.max(1, readInteger(env.WHATSAPP_RECONNECT_MAX_DELAY_MS, 30000)),

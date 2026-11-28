@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import mysql from 'mysql2/promise';
 import { CustomError } from './error.js';
 
@@ -33,15 +34,17 @@ class Mysql {
     }
 
     /**
-     * Retries the database connection until the configured MySQL service is reachable.
+     * Retries startup until MySQL is reachable and the history table exists.
      */
     static async waitForReady({ attempts = 20, delayMs = 3000 } = {}) {
+        const messagesSchema = await readFile(new URL('../data/mysql/002_messages.sql', import.meta.url), 'utf8');
         let lastError = null;
 
         for (let attempt = 1; attempt <= attempts; attempt += 1) {
             try {
                 await Mysql.connect();
                 await Mysql.#query('SELECT 1');
+                await Mysql.#query(messagesSchema);
                 return this;
             } catch (error) {
                 lastError = error;
@@ -68,6 +71,7 @@ class Mysql {
                     await Mysql.#query('SELECT 1');
                     await Mysql.#query('SELECT id FROM scheduled_messages LIMIT 0');
                     await Mysql.#query('SELECT session_id FROM whatsapp_session_access LIMIT 0');
+                    await Mysql.#query('SELECT id FROM messages LIMIT 0');
                 })(),
                 new Promise((resolve, reject) => {
                     timer = setTimeout(() => reject(new Error('Database probe timed out.')), timeoutMs);
@@ -160,6 +164,31 @@ class Mysql {
         }
 
         return inserted;
+    }
+
+    /** Inserts a history row or enriches an earlier undated or undecrypted copy. */
+    static async upsertMessage(row) {
+        const canEnrich = `COALESCE(JSON_TYPE(JSON_EXTRACT(messages.raw, '$.message')), 'NULL') = 'NULL'
+            AND COALESCE(JSON_TYPE(JSON_EXTRACT(incoming.raw, '$.message')), 'NULL') <> 'NULL'`;
+        const canDate = 'messages.sent_at IS NULL AND incoming.sent_at IS NOT NULL';
+        const sql = `INSERT INTO messages (
+            session_id, chat_jid, message_id, from_me, participant, push_name, message_type, body, sent_at, raw
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS incoming
+        ON DUPLICATE KEY UPDATE
+            participant = COALESCE(messages.participant, incoming.participant),
+            push_name = COALESCE(messages.push_name, incoming.push_name),
+            body = IF(${canEnrich}, incoming.body, messages.body),
+            message_type = IF(${canEnrich}, incoming.message_type, messages.message_type),
+            raw = IF(${canEnrich} OR (${canDate}), JSON_SET(
+                IF(${canEnrich}, incoming.raw, messages.raw),
+                '$.key', JSON_EXTRACT(messages.raw, '$.key'),
+                '$.messageTimestamp', JSON_EXTRACT(IF(${canDate}, incoming.raw, messages.raw), '$.messageTimestamp')
+            ), messages.raw),
+            sent_at = COALESCE(messages.sent_at, incoming.sent_at)`;
+        return Mysql.#query(sql, [
+            row.session_id, row.chat_jid, row.message_id, row.from_me, row.participant,
+            row.push_name, row.message_type, row.body, row.sent_at, row.raw,
+        ]);
     }
 
     /**
@@ -275,7 +304,7 @@ class Mysql {
     }
 
     /**
-     * Finds rows using filter, projection, and paging options.
+     * Finds rows using filter, projection, ordered columns, and paging options.
      */
     static async find(table, { filter = {}, view = [], opt = {}, connection = null } = {}) {
         const projection = Array.isArray(view) && view.length > 0
@@ -285,9 +314,10 @@ class Mysql {
             ? Mysql.getWhereStatements(filter)
             : { statement: '', values: [] };
         const whereSql = where.statement ? `WHERE ${where.statement}` : '';
-        const orderSql = opt.order
-            ? `ORDER BY ${Mysql.#quoteIdentifier(Object.keys(opt.order)[0])} ${Object.values(opt.order)[0] === 1 ? 'ASC' : 'DESC'}`
-            : '';
+        const order = Object.entries(opt.order || {}).map(([column, direction]) => {
+            return `${Mysql.#quoteIdentifier(column)} ${direction === 1 ? 'ASC' : 'DESC'}`;
+        });
+        const orderSql = order.length ? `ORDER BY ${order.join(', ')}` : '';
         const limitSql = opt.limit ? `LIMIT ${Number(opt.limit)}` : '';
         const offsetSql = opt.skip ? `OFFSET ${Number(opt.skip)}` : '';
         const sql = `SELECT ${projection} FROM \`${table}\` ${whereSql} ${orderSql} ${limitSql} ${offsetSql}`;

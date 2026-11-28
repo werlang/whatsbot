@@ -103,6 +103,7 @@ async function createManager(t, options = {}) {
     t.after(() => fs.rm(authPath, { recursive: true, force: true }));
     const manager = new WhatsAppClientManager({ clientId: "alpha", authPath }, {
         logger: { error() {}, warn() {} },
+        messageModel: { async upsert() {} },
         ...options,
     });
     t.after(() => manager.destroy());

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { start } from "../app.js";
+import { Mysql } from "../helpers/mysql.js";
 
 /**
  * Creates one never-settling promise, used to keep the WhatsApp boot pending in tests.
@@ -32,7 +33,8 @@ function createRuntimeDoubles({ initialize } = {}) {
     };
 }
 
-test("start listens before the WhatsApp client finishes initializing", async () => {
+test("start listens before the WhatsApp client finishes initializing", async t => {
+    t.mock.method(Mysql, "probe", async () => {});
     const pending = createPendingPromise();
     const doubles = createRuntimeDoubles({ initialize: () => pending.promise });
     const server = await start({ ...doubles, listenPort: 0 });
@@ -50,7 +52,8 @@ test("start listens before the WhatsApp client finishes initializing", async () 
     }
 });
 
-test("start keeps the API up when the WhatsApp client boot fails", async () => {
+test("start keeps the API up when the WhatsApp client boot fails", async t => {
+    t.mock.method(Mysql, "probe", async () => {});
     const doubles = createRuntimeDoubles({
         initialize: async () => { throw new Error('Connection Closed'); },
     });

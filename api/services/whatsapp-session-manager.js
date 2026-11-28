@@ -2,8 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { appConfig } from "../config/app-config.js";
+import { HttpError } from "../helpers/error.js";
+import { normalizeHistoryChatJid } from "../helpers/message-history.js";
 import { normalizeMessageTarget } from "../helpers/message-target.js";
-import { normalizeSessionId } from "../helpers/session.js";
+import { normalizeAccessToken, normalizeSessionId } from "../helpers/session.js";
+import { Message } from "../model/message.js";
 import { ScheduledMessage } from "../model/scheduled-message.js";
 import { buildCommandErrorReply, buildScheduledCommandReply, parseWhatsBotCommand } from "./whatsapp-command.js";
 import { WhatsAppSessionAccessStore } from "./whatsapp-session-access-store.js";
@@ -19,6 +22,7 @@ class WhatsAppSessionManager {
     constructor({
         config = appConfig.whatsapp,
         scheduledMessageModel = ScheduledMessage,
+        messageModel = Message,
         clientFactory,
         logger = console,
         sessionAccessStore = new WhatsAppSessionAccessStore({ authPath: config.authPath, logger }),
@@ -26,6 +30,7 @@ class WhatsAppSessionManager {
         this.config = config;
         this.logger = logger;
         this.scheduledMessageModel = scheduledMessageModel;
+        this.messageModel = messageModel;
         this.sessions = new Map();
         this.restorationPromise = null;
         this.clientBootPromise = Promise.resolve();
@@ -33,6 +38,7 @@ class WhatsAppSessionManager {
         this.sessionAccessStore = sessionAccessStore;
         this.clientFactory = clientFactory || (sessionConfig => new WhatsAppClientManager(sessionConfig, {
             logger: this.logger,
+            messageModel: this.messageModel,
             runClientBoot: operation => this.runClientBoot(operation),
             onSelfCommand: command => this.handleSelfCommand(command),
             buildSelfCommandErrorReply: error => this.buildCommandErrorReply(error),
@@ -207,13 +213,50 @@ class WhatsAppSessionManager {
     }
 
     /**
-     * Verifies one session token before a protected session operation.
+     * Verifies a session token. History always requires one, including for the default session.
      */
-    async assertAuthorizedSession(sessionId, accessToken) {
+    async assertAuthorizedSession(sessionId, accessToken, { history = false } = {}) {
+        const defaultSessionId = this.getDefaultSessionId();
+        if (history) {
+            const token = normalizeAccessToken(accessToken);
+            if (!token) throw new HttpError(401, "Session token is required.");
+
+            // Some deployments have a paired default session without a registry entry.
+            const configuredToken = this.config.historyAccessToken;
+            if (sessionId === defaultSessionId && configuredToken) {
+                const supplied = crypto.createHash("sha256").update(token).digest();
+                const configured = crypto.createHash("sha256").update(configuredToken).digest();
+                if (crypto.timingSafeEqual(supplied, configured)) return;
+            }
+        }
+
         await this.sessionAccessStore.assertSessionAccess(sessionId, accessToken, {
-            allowDefaultSession: true,
-            defaultSessionId: this.getDefaultSessionId(),
+            allowDefaultSession: !history,
+            defaultSessionId,
         });
+    }
+
+    /**
+     * Reads the persisted chat history even when the session has no active socket.
+     */
+    async listMessageHistory(sessionId, chatJid, limit) {
+        const normalizedSessionId = normalizeSessionId(sessionId, { required: true });
+        const session = this.sessions.get(normalizedSessionId);
+        const chatJids = await session?.getHistoryChatJids?.(chatJid) ?? [normalizeHistoryChatJid(chatJid)];
+        return this.messageModel.listByChat(normalizedSessionId, chatJids, limit);
+    }
+
+    /**
+     * Sends an on-demand history request through an already-connected session.
+     */
+    async requestMessageHistory(sessionId, chatJid, count) {
+        const normalizedSessionId = normalizeSessionId(sessionId, { required: true });
+        const session = this.sessions.get(normalizedSessionId);
+        if (!session?.isReady()) {
+            throw new HttpError(503, "WhatsApp session is not ready to request message history.");
+        }
+
+        return session.requestMessageHistory(chatJid, count);
     }
 
     /**

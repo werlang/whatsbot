@@ -6,7 +6,7 @@ WhatsBot is a small two-service Node application for scheduling WhatsApp message
 
 ## What is in this repository
 
-- **`api/`**: Express 5 REST API that stores scheduled messages in MySQL, exposes session/readiness routes, starts the WhatsApp client, and runs the background dispatcher.
+- **`api/`**: Express 5 REST API that stores scheduled messages and conversation history in MySQL, exposes session/readiness routes, starts the WhatsApp client, and runs the background dispatcher.
 - **`web/`**: Express 5 + Mustache SSR app that serves one scheduler page at `/` plus direct static browser JS/CSS from `web/public/`. There is **no Webpack build** in the current project.
 - **`compose.yaml`**: base runtime for `api`, `web`, and `mysql`.
 - **`compose.dev.yaml`**: development override with bind mounts, Node watch mode, and the API inspector port.
@@ -40,8 +40,10 @@ Current HTTP routes:
   - creates one new WhatsApp app session with its own Baileys auth directory
 - `GET /whatsapp/sessions/:sessionId`
   - returns the current state for a specific app session
+- `GET /whatsapp/sessions/:sessionId/history` and `POST /whatsapp/sessions/:sessionId/history/request`
+  - read stored messages and request older messages for one chat. See [Conversation history](#conversation-history).
 - `GET /ready`
-  - HTTP 200 readiness payload for the API runtime; `data.ready` requires a reachable MySQL database with both application tables, at least one ready WhatsApp session, and no recorded scheduler failure
+  - HTTP 200 readiness payload for the API runtime. `data.ready` requires a reachable MySQL database with all three application tables, at least one ready WhatsApp session, and no recorded scheduler failure.
   - includes `database`, explicit `reasons`, `whatsapp.readySessionIds`, and the last tick time, processed count, and error under `scheduler`; the database probe has a one-second deadline and does not cache success
 
 The dispatcher only sends due messages when their owning WhatsApp session is ready. Messages remain pending if their session is still waiting for pairing or temporarily disconnected.
@@ -65,6 +67,32 @@ Example:
 ```
 
 The `scheduled_datetime` token currently uses the API runtime local timezone and is persisted in UTC.
+
+#### Conversation history
+
+WhatsBot stores incoming, outgoing, and synchronized messages in MySQL once they reach its socket. Both history routes require the selected session's `x-whatsbot-session-token`. If the default `main` session has no registry token, generate a separate token with `openssl rand -hex 32` and set `WHATSAPP_HISTORY_ACCESS_TOKEN` in the API process environment. Use that value as the request header for `main` history. Compose passes variables from `.env` to the API when the container is created.
+
+Set `SESSION_TOKEN` to the token and `SESSION_ID` to the paired session ID. Use an `API_URL` reachable from the shell running `curl`. The API listens on port `3000` by default.
+
+```bash
+curl -fsS -G "${API_URL:-http://127.0.0.1:3000}/whatsapp/sessions/${SESSION_ID:-main}/history" \
+  -H "x-whatsbot-session-token: ${SESSION_TOKEN:?set SESSION_TOKEN}" \
+  --data-urlencode 'chatJid=551140048030@c.us' \
+  --data-urlencode 'limit=200'
+```
+
+```bash
+curl -fsS "${API_URL:-http://127.0.0.1:3000}/whatsapp/sessions/${SESSION_ID:-main}/history/request" \
+  -H "x-whatsbot-session-token: ${SESSION_TOKEN:?set SESSION_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"chatJid":"551140048030@c.us","count":50}'
+```
+
+Use a `@c.us`, `@s.whatsapp.net`, `@g.us`, or `@lid` chat JID. `GET` returns the most recent `limit` messages in chronological order under `data.messages`, even when the session is offline. The two phone-number suffixes are equivalent. Phone-number and LID lookups include each other's messages when the session knows the mapping. `limit` defaults to 200 and accepts 1–1000. MySQL stores the raw event internally. The API returns message summaries.
+
+`POST` accepts `count` from 1–50 and requires a connected session. It returns `data.anchor` after sending the request. WhatsApp delivers any messages later, so repeat `GET` to read them. The anchor uses the oldest dated message or a synthetic key when the chat has no dated message. `anchor.timestamp` is the original Baileys message timestamp (normally epoch seconds) for a real key and epoch milliseconds when `anchor.synthetic` is `true`. A synthetic request is experimental and may yield no messages.
+
+`WHATSAPP_SYNC_FULL_HISTORY` defaults to `false`. Set it to `true` in the API process environment before restarting to request full history from the phone. A full sync can transfer gigabytes and take several minutes. WhatsApp may skip replay on an already-paired session. Live capture and on-demand requests work with the default setting.
 
 ### Web
 
@@ -147,11 +175,10 @@ Typical local flow:
 
 ## Persistence and runtime caveats
 
-- **MySQL** stores scheduled messages, delivery lifecycle data, and the session id to hashed session-token plus hashed recovery-password registry used by the login and restore flow.
+- **MySQL** stores scheduled messages, delivery lifecycle data, conversation history, and the session id to hashed session-token plus hashed recovery-password registry used by the login and restore flow.
 - **`whatsapp_auth` named volume** persists the Baileys auth directory mounted at `/whatsapp/auth`, under `baileys/<sessionId>/`, so QR pairing survives container recreation. Credentials use `creds.json` plus per-key files written by `useMultiFileAuthState`; the contact snapshot lives in `chat-directory.json` in the same directory. The API never reads, modifies, or deletes the old `session-*` Chromium profiles.
 - Existing installations that still have `whatsbot-session-access.json` can be migrated forward by creating the `whatsapp_session_access` table and restarting the API once. The API imports legacy entries into MySQL when that file is present, but it no longer writes session access state back to JSON.
-- Schema changes must be applied explicitly through a planned migration workflow. The application must not patch or evolve the database schema at startup.
-- The SQL files under `api/data/mysql/` are schema artifacts, not a runtime migration engine. Provisioning and deployment must execute the appropriate schema or migration steps outside the API process.
+- Provisioning and deployment apply schema changes explicitly outside the API process. On startup the API runs the idempotent [`messages` table creation](api/data/mysql/002_messages.sql) for conversation history.
 - Existing environments created before the multi-session change must apply [api/data/mysql/migrations/20260415_add_session_id_to_scheduled_messages.sql](/Users/pablowerlang/Documents/Workspaces/whatsbot/api/data/mysql/migrations/20260415_add_session_id_to_scheduled_messages.sql) manually before running the updated API.
 - Existing environments that stored session access data in JSON must also apply [api/data/mysql/migrations/20260416_create_whatsapp_session_access.sql](/Users/pablowerlang/Documents/Workspaces/whatsbot/api/data/mysql/migrations/20260416_create_whatsapp_session_access.sql) before restarting the API.
 - If the WhatsApp session becomes invalid, you may need to re-pair by scanning a new QR code.
@@ -190,7 +217,8 @@ The root `.env.example` documents the current Compose-oriented defaults. The mai
 - `API_URL` / `WEB_URL`
 - `MYSQL_DATABASE` / `MYSQL_ROOT_PASSWORD`
 - `SCHEDULER_POLL_INTERVAL_MS` / `SCHEDULER_BATCH_SIZE` / `SCHEDULER_CLAIM_TIMEOUT_MS`
-- API process environment: `WHATSAPP_RECONNECT_MAX_ATTEMPTS` (default `5`; `0` skips the fast phase), `WHATSAPP_RECONNECT_DELAY_MS` (default `1000`), `WHATSAPP_RECONNECT_MAX_DELAY_MS` (default `30000`), `WHATSAPP_RECONNECT_SLOW_RETRY_MS` (default `300000`), and `WHATSAPP_CHAT_DIRECTORY_RETRY_MS` (default `30000`). Inject overrides into the API container environment; adding them only to the root `.env` does not forward them through Compose. Delay values have a minimum of `1` ms.
+- API reconnect and directory settings include `WHATSAPP_RECONNECT_MAX_ATTEMPTS` (default `5`; `0` skips the fast phase), `WHATSAPP_RECONNECT_DELAY_MS` (default `1000`), `WHATSAPP_RECONNECT_MAX_DELAY_MS` (default `30000`), `WHATSAPP_RECONNECT_SLOW_RETRY_MS` (default `300000`), and `WHATSAPP_CHAT_DIRECTORY_RETRY_MS` (default `30000`). Delay values have a minimum of `1` ms. Compose loads the root `.env` into the API container through `env_file`.
+- See [Conversation history](#conversation-history) for `WHATSAPP_SYNC_FULL_HISTORY` and `WHATSAPP_HISTORY_ACCESS_TOKEN`.
 
 Notes:
 
