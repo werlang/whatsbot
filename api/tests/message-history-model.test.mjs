@@ -20,9 +20,10 @@ const row = {
 };
 
 /** Installs an in-process substitute for the external MySQL executor. */
-function mockMysql(t, execute) {
+function mockMysql(t, execute, { migrate = false } = {}) {
     const originalConnection = Mysql.connection;
     t.mock.method(Mysql, "connect", async () => Mysql);
+    if (!migrate) t.mock.method(Mysql, "ensureMessageSchema", async () => {});
     Mysql.connection = { execute };
     t.after(() => { Mysql.connection = originalConnection; });
 }
@@ -86,24 +87,49 @@ test("the oldest dated message keeps the original wire JID for an on-demand requ
 
     assert.deepEqual(await Message.findOldest(sessionId, chatJid), {
         key: { id: "3EB00123", remoteJid: "551140048030@c.us", fromMe: false },
-        timestamp: 1795089600,
+        timestamp: 1795089600000,
     });
     assert.equal(await Message.findOldest(sessionId, "unknown@lid"), null);
 });
 
-test("database startup applies the same idempotent schema on repeated initialization", async t => {
+test("history retries the idempotent migration after startup runs out of attempts", async t => {
     const statements = [];
+    let migrationAvailable = false;
+    let tableExists = false;
     mockMysql(t, async sql => {
         statements.push(sql);
+        if (sql.startsWith("CREATE TABLE")) {
+            if (!migrationAvailable) throw new Error("MySQL is unavailable");
+            tableExists = true;
+        } else if (/\bmessages\b/.test(sql) && !tableExists) {
+            throw new Error("History table is missing");
+        }
         return [[]];
-    });
+    }, { migrate: true });
 
-    await Mysql.waitForReady({ attempts: 1 });
-    await Mysql.waitForReady({ attempts: 1 });
+    await assert.rejects(Mysql.waitForReady({ attempts: 1 }), /MySQL is unavailable/);
+    migrationAvailable = true;
+    await Promise.all([Message.upsert(row), Message.listByChat(sessionId, [chatJid])]);
+    await Mysql.probe();
 
-    assert.equal(statements.length, 4);
     assert.equal(statements[0], "SELECT 1");
     assert.match(statements[1], /^CREATE TABLE IF NOT EXISTS messages \(/);
     assert.match(statements[1], /UNIQUE KEY \w+ \(session_id, message_id\)/);
-    assert.deepEqual(statements.slice(2), statements.slice(0, 2));
+    assert.deepEqual(statements.filter(sql => sql.startsWith("CREATE TABLE")), [statements[1], statements[1]]);
+    assert.ok(statements.some(sql => sql.startsWith("INSERT INTO messages")));
+    assert.ok(statements.includes("SELECT id FROM messages LIMIT 0"));
+});
+
+test("a blocked history migration cannot hold startup indefinitely", async t => {
+    const migration = Promise.withResolvers();
+    t.mock.method(Mysql, "ensureMessageSchema", () => migration.promise);
+    mockMysql(t, async () => [[]], { migrate: true });
+    const release = setTimeout(migration.resolve, 100);
+
+    try {
+        await assert.rejects(Mysql.waitForReady({ attempts: 2, migrationTimeoutMs: 10 }), /migration timed out/i);
+    } finally {
+        clearTimeout(release);
+        migration.resolve();
+    }
 });

@@ -1,10 +1,36 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { BufferJSON, getContentType, jidNormalizedUser, normalizeMessageContent, toNumber } from "baileys";
 
 /**
- * Uses one key for public phone JIDs and their equivalent Baileys wire JIDs.
+ * Uses the same chat key for public JIDs and Baileys live or archived JIDs.
  */
 function normalizeHistoryChatJid(jid) {
-    return typeof jid === "string" ? jidNormalizedUser(jid.trim().toLowerCase()) : "";
+    if (typeof jid !== "string") return "";
+
+    // Baileys cleans hosted JIDs on live messages, but history batches can retain them.
+    const wireJid = jid.trim().toLowerCase().replace(/@hosted$/, "@s.whatsapp.net").replace(/@hosted\.lid$/, "@lid");
+    return jidNormalizedUser(wireJid);
+}
+
+/** Reads Baileys rc14's PN/LID mapping locally, including before a socket exists. */
+async function readStoredHistoryChatAlias(jid, { keys, authDirectory }) {
+    const match = /^(\d{1,32})@(s\.whatsapp\.net|lid)$/.exec(jid);
+    if (!match) return null;
+
+    const [, user, server] = match;
+    const key = server === "lid" ? `${user}_reverse` : user;
+    try {
+        // getLIDForPN can query WhatsApp on a miss. Use the local key store or its file instead.
+        const aliasUser = keys
+            ? (await keys.get("lid-mapping", [key]))?.[key]
+            : JSON.parse(await readFile(path.join(authDirectory, `lid-mapping-${key}.json`), "utf8"));
+        return typeof aliasUser === "string" && /^\d{1,32}$/.test(aliasUser)
+            ? `${aliasUser}@${server === "lid" ? "s.whatsapp.net" : "lid"}`
+            : null;
+    } catch {
+        return null;
+    }
 }
 
 /**
@@ -41,11 +67,13 @@ function mapHistoryMessage(sessionId, message, chatJid = normalizeHistoryChatJid
         message_type: type,
         body,
         sent_at: readMessageDate(message.messageTimestamp),
-        // Baileys adds alternate JIDs that the protobuf JSON encoder omits.
-        raw: JSON.stringify({ ...message, key: { ...key } }, (name, value) => typeof value === "bigint"
-            ? value.toString()
-            : BufferJSON.replacer(name, value)),
+        // Keep alternate JIDs but leave app-state and group encryption keys in Baileys' key store.
+        raw: JSON.stringify({ ...message, key: { ...key } }, (name, value) => {
+            if (name === "appStateSyncKeyShare" || name === "senderKeyDistributionMessage"
+                || name === "fastRatchetKeySenderKeyDistributionMessage") return undefined;
+            return typeof value === "bigint" ? value.toString() : BufferJSON.replacer(name, value);
+        }),
     };
 }
 
-export { mapHistoryMessage, normalizeHistoryChatJid };
+export { mapHistoryMessage, normalizeHistoryChatJid, readStoredHistoryChatAlias };

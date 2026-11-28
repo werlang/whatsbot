@@ -168,6 +168,7 @@ test('Mysql.probe bounds a hung database operation', async t => {
 test('Mysql.probe checks connectivity and required tables on every call', async t => {
     const statements = [];
     t.mock.method(Mysql, 'connect', async () => Mysql);
+    t.mock.method(Mysql, 'ensureMessageSchema', async () => {});
     const originalConnection = Mysql.connection;
     Mysql.connection = { async execute(sql) { statements.push(sql); return [[]]; } };
     t.after(() => { Mysql.connection = originalConnection; });

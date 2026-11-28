@@ -8,6 +8,7 @@ import { CustomError } from './error.js';
 class Mysql {
     static connected = false;
     static connection = null;
+    static #messageSchemaPromise = null;
 
     /**
      * Opens the shared MySQL connection pool when needed.
@@ -36,27 +37,48 @@ class Mysql {
     /**
      * Retries startup until MySQL is reachable and the history table exists.
      */
-    static async waitForReady({ attempts = 20, delayMs = 3000 } = {}) {
-        const messagesSchema = await readFile(new URL('../data/mysql/002_messages.sql', import.meta.url), 'utf8');
+    static async waitForReady({ attempts = 20, delayMs = 3000, migrationTimeoutMs = 5000 } = {}) {
+        const migrationTimeout = new Error('History migration timed out.');
         let lastError = null;
 
         for (let attempt = 1; attempt <= attempts; attempt += 1) {
+            let timer;
             try {
                 await Mysql.connect();
                 await Mysql.#query('SELECT 1');
-                await Mysql.#query(messagesSchema);
+                await Promise.race([
+                    Mysql.ensureMessageSchema(),
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(migrationTimeout), migrationTimeoutMs);
+                    }),
+                ]);
                 return this;
             } catch (error) {
+                // Closing the pool would wait for the same blocked DDL and keep HTTP offline.
+                if (error === migrationTimeout) throw error;
                 lastError = error;
                 await Mysql.close();
 
                 if (attempt < attempts) {
                     await new Promise(resolve => setTimeout(resolve, delayMs));
                 }
+            } finally {
+                clearTimeout(timer);
             }
         }
 
         throw lastError;
+    }
+
+    /** Shares the migration across callers and lets the next caller retry a failed attempt. */
+    static async ensureMessageSchema() {
+        Mysql.#messageSchemaPromise ??= readFile(new URL('../data/mysql/002_messages.sql', import.meta.url), 'utf8')
+            .then(schema => Mysql.#query(schema))
+            .catch(error => {
+                Mysql.#messageSchemaPromise = null;
+                throw error;
+            });
+        await Mysql.#messageSchemaPromise;
     }
 
     /**
@@ -71,6 +93,7 @@ class Mysql {
                     await Mysql.#query('SELECT 1');
                     await Mysql.#query('SELECT id FROM scheduled_messages LIMIT 0');
                     await Mysql.#query('SELECT session_id FROM whatsapp_session_access LIMIT 0');
+                    await Mysql.ensureMessageSchema();
                     await Mysql.#query('SELECT id FROM messages LIMIT 0');
                 })(),
                 new Promise((resolve, reject) => {
@@ -168,6 +191,7 @@ class Mysql {
 
     /** Inserts a history row or enriches an earlier undated or undecrypted copy. */
     static async upsertMessage(row) {
+        await Mysql.ensureMessageSchema();
         const canEnrich = `COALESCE(JSON_TYPE(JSON_EXTRACT(messages.raw, '$.message')), 'NULL') = 'NULL'
             AND COALESCE(JSON_TYPE(JSON_EXTRACT(incoming.raw, '$.message')), 'NULL') <> 'NULL'`;
         const canDate = 'messages.sent_at IS NULL AND incoming.sent_at IS NOT NULL';

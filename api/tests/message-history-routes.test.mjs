@@ -18,7 +18,7 @@ const ALPHA_TOKEN = "b".repeat(64);
 /**
  * Starts an HTTP-only app with an in-memory access registry and an injected history model.
  */
-async function startHistoryApi(t, { messageModel, clientFactory = () => assert.fail("Unexpected socket boot") } = {}) {
+async function startHistoryApi(t, { messageModel, mainRegistryToken, clientFactory = () => assert.fail("Unexpected socket boot") } = {}) {
     const authPath = await fs.mkdtemp(path.join(os.tmpdir(), "whatsbot-history-"));
     t.after(() => fs.rm(authPath, { recursive: true, force: true }));
     const config = createAppConfig({ WHATSAPP_HISTORY_ACCESS_TOKEN: MAIN_TOKEN }).whatsapp;
@@ -30,8 +30,8 @@ async function startHistoryApi(t, { messageModel, clientFactory = () => assert.f
             authPath,
             sessionAccessModel: {
                 async findBySessionId(sessionId) {
-                    if (sessionId !== "alpha") return null;
-                    return { sessionId, accessTokenHash: createHash("sha256").update(ALPHA_TOKEN).digest("hex") };
+                    const token = sessionId === "alpha" ? ALPHA_TOKEN : sessionId === "main" ? mainRegistryToken : null;
+                    return token ? { sessionId, accessTokenHash: createHash("sha256").update(token).digest("hex") } : null;
                 },
             },
         }),
@@ -50,7 +50,7 @@ async function startHistoryApi(t, { messageModel, clientFactory = () => assert.f
         body: body === undefined ? undefined : JSON.stringify(body),
     });
 
-    return { request, whatsappClient };
+    return { authPath, request, whatsappClient };
 }
 
 test("GET history reads an authorized chat offline in the standard envelope", async t => {
@@ -71,6 +71,22 @@ test("GET history reads an authorized chat offline in the standard envelope", as
     ]);
 });
 
+test("GET history includes persisted phone and LID aliases without creating a socket", async t => {
+    const listByChat = t.mock.fn(async () => []);
+    const { authPath, request } = await startHistoryApi(t, { messageModel: { listByChat } });
+    const directory = path.join(authPath, "baileys", "main");
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, "lid-mapping-551140048030.json"), JSON.stringify("12345"));
+    await fs.writeFile(path.join(directory, "lid-mapping-12345_reverse.json"), JSON.stringify("551140048030"));
+
+    assert.equal((await request(`/main/history?chatJid=${CHAT_JID}`)).status, 200);
+    assert.equal((await request("/main/history?chatJid=12345@lid")).status, 200);
+    assert.deepEqual(listByChat.mock.calls.map(call => call.arguments), [
+        ["main", [PHONE_JID, "12345@lid"], 200],
+        ["main", ["12345@lid", PHONE_JID], 200],
+    ]);
+});
+
 test("history requires a token scoped to the selected session", async t => {
     const listByChat = t.mock.fn();
     const { request } = await startHistoryApi(t, { messageModel: { listByChat } });
@@ -84,6 +100,17 @@ test("history requires a token scoped to the selected session", async t => {
     const onDemand = await request("/alpha/history/request", { body: { chatJid: CHAT_JID, count: 50 } });
     assert.equal(onDemand.status, 401);
     assert.equal(listByChat.mock.callCount(), 0);
+});
+
+test("the default history token is only a fallback for an unregistered default session", async t => {
+    const listByChat = t.mock.fn(async () => []);
+    const registryToken = "c".repeat(64);
+    const { request } = await startHistoryApi(t, { messageModel: { listByChat }, mainRegistryToken: registryToken });
+    const url = `/main/history?chatJid=${CHAT_JID}`;
+
+    assert.equal((await request(url)).status, 401);
+    assert.equal((await request(url, { token: registryToken })).status, 200);
+    assert.equal(listByChat.mock.callCount(), 1);
 });
 
 test("history rejects invalid chat addresses, limits, and counts before reaching the model or client", async t => {
@@ -103,7 +130,7 @@ test("history rejects invalid chat addresses, limits, and counts before reaching
 });
 
 test("POST history request dispatches only through an active ready session and returns its anchor", async t => {
-    const anchor = { key: { remoteJid: "123@lid", fromMe: false, id: "known" }, timestamp: 1776254400, synthetic: false };
+    const anchor = { key: { remoteJid: "123@lid", fromMe: false, id: "known" }, timestamp: 1776254400000, synthetic: false };
     const dispatch = t.mock.fn(async () => anchor);
     const { request, whatsappClient } = await startHistoryApi(t, {
         clientFactory: () => ({ async initialize() {}, isReady: () => true, requestMessageHistory: dispatch }),

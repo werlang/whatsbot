@@ -9,16 +9,6 @@ function readDateTime(value) {
     return new Date(value);
 }
 
-/** Reads the numeric Baileys timestamp, including a serialized protobuf Long. */
-function readMessageTimestamp(value, sentAt) {
-    const timestamp = value && typeof value === "object"
-        ? value.high * 2 ** 32 + (value.low >>> 0)
-        : Number(value);
-    return Number.isSafeInteger(timestamp) && timestamp > 0
-        ? timestamp
-        : Math.floor(readDateTime(sentAt).getTime() / 1000);
-}
-
 /** Stores the messages observed by one WhatsApp session. */
 class Message extends Model {
     static table = "messages";
@@ -54,6 +44,7 @@ class Message extends Model {
 
     /** Returns the latest bounded set for one chat, ordered oldest to newest. */
     static async listByChat(sessionId, chatJids, limit = 200) {
+        await this.driver.ensureMessageSchema();
         const rows = await this.find({
             filter: { session_id: sessionId, chat_jid: chatJids },
             opt: { order: { sent_at: -1, id: -1 }, limit },
@@ -61,8 +52,9 @@ class Message extends Model {
         return rows.reverse();
     }
 
-    /** Loads the oldest dated message and its original Baileys anchor key. */
+    /** Loads the original Baileys anchor key and the millisecond timestamp used by history requests. */
     static async findOldest(sessionId, chatJids) {
+        await this.driver.ensureMessageSchema();
         const [row] = await this.driver.find(this.table, {
             filter: { session_id: sessionId, chat_jid: chatJids, sent_at: { not: null } },
             view: ["chat_jid", "message_id", "from_me", "sent_at", "raw"],
@@ -77,7 +69,7 @@ class Message extends Model {
                 fromMe: Boolean(row.from_me),
                 id: row.message_id,
             },
-            timestamp: readMessageTimestamp(raw?.messageTimestamp, row.sent_at),
+            timestamp: readDateTime(row.sent_at).getTime(),
         };
     }
 }

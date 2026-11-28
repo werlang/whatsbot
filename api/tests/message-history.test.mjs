@@ -106,6 +106,33 @@ test("retains keyed undated messages and cannot persist an envelope without a me
     assert.equal(mapHistoryMessage("alpha", { key: { remoteJid: phoneJid } }), null);
 });
 
+test("history preserves message envelopes without storing WhatsApp app-state or group encryption keys", () => {
+    const message = proto.WebMessageInfo.fromObject({
+        ...textMessage("key-share"),
+        message: { protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_SHARE,
+            appStateSyncKeyShare: { keys: [{ keyData: { keyData: Buffer.from("fixture") } }] },
+        } },
+    });
+    const row = mapHistoryMessage("alpha", message);
+
+    assert.equal(row.message_id, "key-share");
+    assert.deepEqual(JSON.parse(row.raw).message.protocolMessage, { type: "APP_STATE_SYNC_KEY_SHARE" });
+    assert.equal(message.message.protocolMessage.appStateSyncKeyShare.keys.length, 1);
+
+    const group = proto.WebMessageInfo.fromObject({
+        ...textMessage("group-key-share", { remoteJid: groupJid }),
+        message: {
+            conversation: "Group text",
+            senderKeyDistributionMessage: { axolotlSenderKeyDistributionMessage: Buffer.from("fixture") },
+            fastRatchetKeySenderKeyDistributionMessage: { axolotlSenderKeyDistributionMessage: Buffer.from("fixture") },
+        },
+    });
+    const groupRow = mapHistoryMessage("alpha", group);
+    assert.equal(groupRow.body, "Group text");
+    assert.deepEqual(JSON.parse(groupRow.raw).message, { conversation: "Group text" });
+});
+
 test("persists all socket upsert types and isolates failed writes from the rest of a batch", async t => {
     const writes = [];
     const model = {
@@ -146,6 +173,29 @@ test("history storage does not delay dispatch of a live self command", async t =
     }
 });
 
+test("graceful shutdown waits for an accepted history batch to finish", async t => {
+    const pendingWrite = Promise.withResolvers();
+    const writes = [];
+    const model = { async upsert(row) {
+        writes.push(row.message_id);
+        if (row.message_id === "first") await pendingWrite.promise;
+    } };
+    const { manager, socket } = await createHarness(t, { model });
+    socket.ev.emit("messaging-history.set", { messages: [textMessage("first"), textMessage("second")] });
+    let stopped = false;
+    const shutdown = manager.destroy().then(() => { stopped = true; });
+
+    try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(stopped, false);
+        assert.deepEqual(writes, ["first"]);
+    } finally {
+        pendingWrite.resolve();
+        await shutdown;
+    }
+    assert.deepEqual(writes, ["first", "second"]);
+});
+
 test("persists buffered on-demand messages with a locally resolved phone JID and logs one batch summary", async t => {
     const writes = [];
     const { manager, socket, logs } = await createHarness(t, {
@@ -168,6 +218,25 @@ test("persists buffered on-demand messages with a locally resolved phone JID and
     assert.deepEqual(logs, [["WhatsApp history batch for session main:", {
         progress: 75, isLatest: false, syncType: 6, isOnDemand: true, messageCount: 1,
     }]]);
+});
+
+test("archived hosted phone and LID messages are indexed under their public chat aliases", async t => {
+    const writes = [];
+    const { manager } = await createHarness(t, {
+        model: { async upsert(row) { writes.push(row); } },
+    });
+    const hostedPn = "551140048030@hosted";
+    const hostedLid = "12345678901234@hosted.lid";
+    await manager.ingestHistorySet({
+        chats: [{ id: hostedLid, pnJid: hostedPn }],
+        messages: [
+            textMessage("hosted-pn", { remoteJid: hostedPn }),
+            textMessage("hosted-lid", { remoteJid: hostedLid }),
+        ],
+    });
+
+    assert.deepEqual(writes.map(row => row.chat_jid), [phoneJid, phoneJid]);
+    assert.deepEqual(writes.map(row => JSON.parse(row.raw).key.remoteJid), [hostedPn, hostedLid]);
 });
 
 test("resolves a persisted alias after startup and falls back when the local auth store fails", async t => {
@@ -209,8 +278,8 @@ test("requests history using a synthetic random anchor and waits only for the so
 });
 
 test("reuses the stored original anchor until a new history write and enables full batches when configured", async t => {
-    const previous = { key: { id: "original", remoteJid: lidJid, fromMe: true }, timestamp: 1776254400 };
-    const earlier = { key: { id: "earlier", remoteJid: phoneJid, fromMe: false }, timestamp: 1776254300 };
+    const previous = { key: { id: "original", remoteJid: lidJid, fromMe: true }, timestamp: 1776254400123 };
+    const earlier = { key: { id: "earlier", remoteJid: phoneJid, fromMe: false }, timestamp: 1776254300000 };
     const lookups = [];
     let oldest = previous;
     const { manager, socketCalls, socketOptions } = await createHarness(t, {
@@ -227,7 +296,7 @@ test("reuses the stored original anchor until a new history write and enables fu
     assert.deepEqual(await manager.requestMessageHistory(publicJid, 5), { ...earlier, synthetic: false });
 
     assert.deepEqual(lookups, [["main", [phoneJid]], ["main", [phoneJid]]]);
-    assert.deepEqual(socketCalls, [[50, previous.key, 1776254400], [5, previous.key, 1776254400], [5, earlier.key, 1776254300]]);
+    assert.deepEqual(socketCalls, [[50, previous.key, 1776254400123], [5, previous.key, 1776254400123], [5, earlier.key, 1776254300000]]);
     assert.equal(socketOptions[0].syncFullHistory, true);
     assert.deepEqual(socketOptions[0].browser.slice(0, 2), ["Mac OS", "Desktop"]);
     assert.equal(socketOptions[0].shouldSyncHistoryMessage({ syncType: proto.HistorySync.HistorySyncType.FULL }), true);

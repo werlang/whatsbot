@@ -90,9 +90,11 @@ curl -fsS "${API_URL:-http://127.0.0.1:3000}/whatsapp/sessions/${SESSION_ID:-mai
 
 Use a `@c.us`, `@s.whatsapp.net`, `@g.us`, or `@lid` chat JID. `GET` returns the most recent `limit` messages in chronological order under `data.messages`, even when the session is offline. The two phone-number suffixes are equivalent. Phone-number and LID lookups include each other's messages when the session knows the mapping. `limit` defaults to 200 and accepts 1–1000. MySQL stores the raw event internally. The API returns message summaries.
 
-`POST` accepts `count` from 1–50 and requires a connected session. It returns `data.anchor` after sending the request. WhatsApp delivers any messages later, so repeat `GET` to read them. The anchor uses the oldest dated message or a synthetic key when the chat has no dated message. `anchor.timestamp` is the original Baileys message timestamp (normally epoch seconds) for a real key and epoch milliseconds when `anchor.synthetic` is `true`. A synthetic request is experimental and may yield no messages.
+`POST` accepts `count` from 1–50 and requires a connected session. It returns `data.anchor` after sending the request. WhatsApp delivers any messages later, so repeat `GET` to read them. The anchor uses the oldest dated message or a synthetic key when the chat has no dated message. `anchor.timestamp` is in Unix epoch milliseconds. A synthetic request is experimental and may yield no messages.
 
 `WHATSAPP_SYNC_FULL_HISTORY` defaults to `false`. Set it to `true` in the API process environment before restarting to request full history from the phone. A full sync can transfer gigabytes and take several minutes. WhatsApp may skip replay on an already-paired session. Live capture and on-demand requests work with the default setting.
+
+Each message currently incurs one database write. History stores both the extracted body and the JSON envelope, omitting app-state and group encryption keys. The table has no automatic retention, so its size and the space required for backups grow with message volume.
 
 ### Web
 

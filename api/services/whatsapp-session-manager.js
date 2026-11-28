@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { appConfig } from "../config/app-config.js";
 import { HttpError } from "../helpers/error.js";
-import { normalizeHistoryChatJid } from "../helpers/message-history.js";
+import { normalizeHistoryChatJid, readStoredHistoryChatAlias } from "../helpers/message-history.js";
 import { normalizeMessageTarget } from "../helpers/message-target.js";
 import { normalizeAccessToken, normalizeSessionId } from "../helpers/session.js";
 import { Message } from "../model/message.js";
@@ -226,7 +226,8 @@ class WhatsAppSessionManager {
             if (sessionId === defaultSessionId && configuredToken) {
                 const supplied = crypto.createHash("sha256").update(token).digest();
                 const configured = crypto.createHash("sha256").update(configuredToken).digest();
-                if (crypto.timingSafeEqual(supplied, configured)) return;
+                if (crypto.timingSafeEqual(supplied, configured)
+                    && !await this.sessionAccessStore.getBySessionId(sessionId)) return;
             }
         }
 
@@ -242,7 +243,16 @@ class WhatsAppSessionManager {
     async listMessageHistory(sessionId, chatJid, limit) {
         const normalizedSessionId = normalizeSessionId(sessionId, { required: true });
         const session = this.sessions.get(normalizedSessionId);
-        const chatJids = await session?.getHistoryChatJids?.(chatJid) ?? [normalizeHistoryChatJid(chatJid)];
+        if (session?.getHistoryChatJids) {
+            const chatJids = await session.getHistoryChatJids(chatJid);
+            return this.messageModel.listByChat(normalizedSessionId, chatJids, limit);
+        }
+
+        const jid = normalizeHistoryChatJid(chatJid);
+        const alias = await readStoredHistoryChatAlias(jid, {
+            authDirectory: path.join(this.config.authPath, "baileys", normalizedSessionId),
+        });
+        const chatJids = alias ? [jid, alias] : [jid];
         return this.messageModel.listByChat(normalizedSessionId, chatJids, limit);
     }
 

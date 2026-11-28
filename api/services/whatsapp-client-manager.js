@@ -6,13 +6,14 @@ import pino from "pino";
 import QRCode from "qrcode";
 import { appConfig } from "../config/app-config.js";
 import { HttpError } from "../helpers/error.js";
-import { mapHistoryMessage, normalizeHistoryChatJid } from "../helpers/message-history.js";
+import { mapHistoryMessage, normalizeHistoryChatJid, readStoredHistoryChatAlias } from "../helpers/message-history.js";
 import { CONTACT_TARGET_TYPE, GROUP_TARGET_TYPE, normalizeMessageTarget } from "../helpers/message-target.js";
 import { normalizePhoneNumber } from "../helpers/phone-number.js";
 import { Message } from "../model/message.js";
 import { isWhatsBotCommand } from "./whatsapp-command.js";
 
 const BRAZIL_COUNTRY_CODE = "55";
+const HISTORY_SHUTDOWN_TIMEOUT_MS = 2000;
 const CONTACT_SERVER = "s.whatsapp.net";
 const CONTACT_CHAT_SERVER = "c.us";
 const GROUP_ID_PATTERN = /^(\d+(?:-\d+)?)@g\.us$/i;
@@ -221,6 +222,7 @@ class WhatsAppClientManager {
         this.createAuthState = createAuthState;
         this.messageModel = messageModel;
         this.historyAnchors = new Map();
+        this.pendingHistoryBatches = new Set();
         this.client = null;
         this.saveCreds = null;
         this.saveCredsPromise = null;
@@ -612,9 +614,18 @@ class WhatsAppClientManager {
     }
 
     /**
-     * Persists a batch sequentially with per-message failure isolation and no message content in logs.
+     * Tracks an accepted batch so a graceful shutdown can give its writes time to finish.
      */
-    async persistMessageHistory(messages) {
+    persistMessageHistory(messages) {
+        if (messages.length === 0) return Promise.resolve();
+
+        const batch = this.writeHistoryMessages(messages).finally(() => this.pendingHistoryBatches.delete(batch));
+        this.pendingHistoryBatches.add(batch);
+        return batch;
+    }
+
+    /** Persists a batch sequentially with per-message failure isolation and redacted logs. */
+    async writeHistoryMessages(messages) {
         for (const message of messages) {
             try {
                 const wireJid = normalizeHistoryChatJid(message?.key?.remoteJid);
@@ -673,30 +684,13 @@ class WhatsAppClientManager {
             }
         }
         if (chatJids.size === 1) {
-            const storedAlias = await this.readStoredHistoryChatAlias(jid);
+            const storedAlias = await readStoredHistoryChatAlias(jid, {
+                keys: this.client?.authState?.keys,
+                authDirectory: this.getAuthDirectory(),
+            });
             if (storedAlias) chatJids.add(storedAlias);
         }
         return [...chatJids];
-    }
-
-    /**
-     * Reads Baileys' persisted PN/LID pair after a restart, when the directory map is still empty.
-     */
-    async readStoredHistoryChatAlias(jid) {
-        const { user, server } = splitJid(jid);
-        if (server !== CONTACT_SERVER && server !== "lid") return null;
-
-        // Baileys rc14's getLIDForPN falls back to USync on a miss. A history read stays local.
-        const key = server === "lid" ? `${user}_reverse` : user;
-        try {
-            const keys = this.client?.authState?.keys;
-            const mapping = await keys?.get("lid-mapping", [key]);
-            const aliasUser = mapping?.[key];
-            if (/^\d{1,32}$/.test(aliasUser)) return `${aliasUser}@${server === "lid" ? CONTACT_SERVER : "lid"}`;
-        } catch {
-            // History remains readable using the requested JID when the local auth store is unavailable.
-        }
-        return null;
     }
 
     /**
@@ -1468,6 +1462,13 @@ class WhatsAppClientManager {
         }
 
         for (const chat of Array.isArray(payload?.chats) ? payload.chats : []) {
+            // Buffered syncs can drop the mapping list while keeping both aliases on the chat.
+            const jid = normalizeHistoryChatJid(chat?.id);
+            const lid = jid.endsWith("@lid") ? jid : normalizeHistoryChatJid(chat?.lidJid);
+            const pn = jid.endsWith(`@${CONTACT_SERVER}`) ? jid : normalizeHistoryChatJid(chat?.pnJid);
+            if (lid.endsWith("@lid") && pn.endsWith(`@${CONTACT_SERVER}`)) {
+                changed = this.storeLidMapping({ lid, pn }) || changed;
+            }
             changed = this.mergeChatRecord(chat) || changed;
         }
 
@@ -2187,6 +2188,7 @@ class WhatsAppClientManager {
         this.reconnectStopped = true;
         this.cancelReconnect();
         await this.initializingPromise?.catch(() => {});
+        await this.drainHistoryBatches();
         await this.flushChatDirectory().catch(() => {});
         await this.disposeClient();
         this.updateState({
@@ -2199,6 +2201,21 @@ class WhatsAppClientManager {
             clientInfo: null,
             disconnectReason: null,
         });
+    }
+
+    /** Gives accepted writes a bounded grace period even when the database is unavailable. */
+    async drainHistoryBatches() {
+        if (this.pendingHistoryBatches.size === 0) return;
+
+        let timer;
+        try {
+            await Promise.race([
+                Promise.allSettled(this.pendingHistoryBatches),
+                new Promise(resolve => { timer = setTimeout(resolve, HISTORY_SHUTDOWN_TIMEOUT_MS); }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /**
