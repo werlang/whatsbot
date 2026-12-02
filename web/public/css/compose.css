@@ -20,6 +20,8 @@
 
 .compose__body {
     display: grid;
+    /* Keep rows at content height when the desktop pane has spare vertical space. */
+    align-content: start;
     gap: var(--space-6);
     padding: var(--space-2) var(--space-4) var(--space-6);
 

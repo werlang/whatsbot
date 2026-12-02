@@ -136,7 +136,7 @@ No `!important` declarations are used anywhere; `[hidden]` overrides are colocat
 
 - Mobile-first CSS using `min-width` media queries (`640px`, `768px`, `1024px`, `1280px`) and `@container (min-width: 40rem)` on `.queue` so `.ticket` rows adapt to their container width.
 - **Below `1024px`**: Single-column flow (`dvh`-safe), sticky `.board`, `.workspace-tabs` switches between Queue and Compose, `.compose__footer` sticks to the bottom edge with `safe-area-inset-bottom`.
-- **`>= 1024px` (`/session/:id`)**: Fixed `100dvh` shell; two-column grid (`27rem` / `30rem` Compose on left with independently scrolling `.compose__body` and pinned `.compose__footer`; Queue scrolling independently on right).
+- **`>= 1024px` (`/session/:id`)**: Fixed `100dvh` shell; two-column grid (`27rem` / `30rem` Compose on left with an independently scrolling `.compose__body` whose rows stay at content height so extra vertical space stays below the compose content, and a pinned `.compose__footer`; Queue scrolling independently on right).
 
 ---
 
