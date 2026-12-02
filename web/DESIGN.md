@@ -110,7 +110,7 @@ No `!important` declarations are used anywhere; `[hidden]` overrides are colocat
 5. **Compose Pane (`.compose`)**:
    - Phone number input (`#phone-number`) is first-class, with live non-mutating formatted preview (`#phone-echo`).
    - Saved contacts/groups autocomplete (`#recipient-entry` + `#recipient-directory`), gracefully disabled with clear helper text when `chatDirectory` is empty.
-   - Quick time presets (`.preset[aria-pressed="true|false"]`) + `datetime-local` input + timezone hint.
+   - Equal-width quick time presets (`.preset[aria-pressed="true|false"]`) share the `2.75rem` minimum height of the `datetime-local` input and Schedule button. The timezone hint sits below the input.
    - Sticky footer (`.compose__footer`) with inline `.feedback`, live `.compose__summary`, and primary `#schedule-submit` (`Schedule` / `Save changes`).
    - Edit mode shows `.mode-tag` (`Editing`) and `[data-role="schedule-cancel-edit"]`.
 6. **Session Panel (`.session-panel`)**:
