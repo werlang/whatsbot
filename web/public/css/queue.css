@@ -164,12 +164,14 @@
     font-variant-numeric: tabular-nums;
 
     .icon {
+        flex-shrink: 0;
         inline-size: 1rem;
         block-size: 1rem;
         color: var(--color-ink-muted);
     }
 
     span {
+        min-inline-size: 0;
         overflow: clip;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -195,11 +197,20 @@
 }
 
 .ticket__note {
-    flex-basis: 100%;
+    grid-column: 1 / -1;
     font-size: var(--text-xs);
     line-height: var(--leading-snug);
     color: var(--color-ink-muted);
-    text-align: end;
+    text-align: start;
+
+    @media (min-width: 1024px) {
+        text-align: end;
+    }
+
+    @container (min-width: 40rem) {
+        grid-column: 2 / 4;
+        text-align: end;
+    }
 }
 
 .ticket__status {

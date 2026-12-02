@@ -868,13 +868,6 @@ function buildTicketElement(elements, scheduledMessage, { isNextPending = false,
 
     statusCell.append(statusMark, relativeEl);
 
-    if (viewModel.sentReason) {
-        const noteEl = document.createElement("p");
-        noteEl.className = "ticket__note";
-        noteEl.textContent = viewModel.sentReason;
-        statusCell.append(noteEl);
-    }
-
     const actionsCell = document.createElement("div");
     actionsCell.className = "ticket__actions";
 
@@ -903,6 +896,14 @@ function buildTicketElement(elements, scheduledMessage, { isNextPending = false,
     }
 
     row.append(whenCell, whatCell, statusCell, actionsCell);
+
+    if (viewModel.sentReason) {
+        const noteEl = document.createElement("p");
+        noteEl.className = "ticket__note";
+        noteEl.textContent = viewModel.sentReason;
+        row.append(noteEl);
+    }
+
     return row;
 }
 
