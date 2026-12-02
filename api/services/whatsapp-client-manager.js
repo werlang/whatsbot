@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { Browsers, DisconnectReason, makeWASocket, proto, useMultiFileAuthState } from "baileys";
+import { Browsers, DisconnectReason, fetchLatestWaWebVersion, makeWASocket, proto, useMultiFileAuthState } from "baileys";
 import pino from "pino";
 import QRCode from "qrcode";
 import { appConfig } from "../config/app-config.js";
@@ -29,7 +29,42 @@ const AVATAR_CACHE_MISS_TTL_MS = 2 * 60 * 1000;
 const AVATAR_MAX_IN_FLIGHT = 4;
 const AVATAR_MAX_QUEUED = 32;
 const AVATAR_LOOKUP_TIMEOUT_MS = 5000;
+const WA_WEB_VERSION_TTL_MS = 60 * 60 * 1000;
+const WA_WEB_VERSION_TIMEOUT_MS = 5000;
 const ptBrCollator = new Intl.Collator("pt-BR");
+
+// Baileys bundles a frozen WhatsApp Web build number. WhatsApp rejects a stale client before the QR
+// phase (stream:error 405 "connection failure", no QR, endless reconnects), so the advertised version
+// is refreshed from the server and reused for an hour.
+let waWebVersionCache = { version: null, fetchedAt: 0 };
+
+/**
+ * Resolves the WhatsApp Web version a socket must advertise.
+ *
+ * @param {{ now?: number }} [options] Current epoch milliseconds (injectable for tests).
+ * @returns {Promise<number[]|null>} Version to advertise, or null to keep the library default.
+ */
+async function resolveWaWebVersion({ now = Date.now() } = {}) {
+    if (waWebVersionCache.version && now - waWebVersionCache.fetchedAt < WA_WEB_VERSION_TTL_MS) {
+        return waWebVersionCache.version;
+    }
+
+    try {
+        const fetched = await fetchLatestWaWebVersion({ timeoutMs: WA_WEB_VERSION_TIMEOUT_MS });
+        const version = Array.isArray(fetched?.version) ? fetched.version : null;
+        const usable = version && version.length >= 3 && version.every(part => Number.isInteger(part));
+
+        if (!usable) {
+            return waWebVersionCache.version;
+        }
+
+        waWebVersionCache = { version, fetchedAt: now };
+        return version;
+    } catch {
+        // A failed lookup must never block a boot; the bundled default is worse but still a socket.
+        return waWebVersionCache.version;
+    }
+}
 
 /**
  * Folds one directory label for prefix comparison, ignoring case and diacritics.
@@ -173,15 +208,19 @@ function readDisconnectReasonName(statusCode) {
  *
  * @param {object} auth Multi-file authentication state.
  * @param {object} historyOptions History options for the configured session.
- * @returns {object} Baileys socket.
+ * @returns {Promise<object>} Baileys socket.
  */
-function createDefaultSocket(auth, historyOptions) {
+async function createDefaultSocket(auth, historyOptions) {
+    const version = await resolveWaWebVersion();
+
     return makeWASocket({
         auth,
         logger: pino({ level: BAILEYS_LOG_LEVEL }),
         printQRInTerminal: false,
         markOnlineOnConnect: false,
         ...historyOptions,
+        // Advertised last: a resolved version must win over any default carried by the options.
+        ...(version ? { version } : {}),
         generateHighQualityLinkPreview: false,
         getMessage: async () => undefined,
     });
